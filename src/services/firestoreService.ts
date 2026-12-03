@@ -253,8 +253,6 @@ export async function updateFlightQuickStatus(
     const nextDelayMinutes =
       statusOverride === 'DELAYED'
         ? Math.min(1440, Math.max(15, currentDelayMinutes || 30))
-        : statusOverride === 'AUTO'
-        ? Math.min(1440, Math.max(0, currentDelayMinutes || 0))
         : 0;
 
     await updateDoc(doc(db, FLIGHTS_COL, flightId), {

@@ -50,6 +50,7 @@ import { DailyScheduleExplorer } from './components/DailyScheduleExplorer';
 import { LiveFlightMap, MapFocusPoint } from './components/LiveFlightMap';
 import { FlightFormModal } from './components/FlightFormModal';
 import { UsersPermissionsModal } from './components/UsersPermissionsModal';
+import { AboutTrackingModal } from './components/AboutTrackingModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 function SmartFlightTrackerContent() {
@@ -86,6 +87,7 @@ function SmartFlightTrackerContent() {
   const [isUsersModalOpen, setIsUsersModalOpen] = useState<boolean>(false);
   const [isSeedingFlights, setIsSeedingFlights] = useState<boolean>(false);
   const [adminFeedback, setAdminFeedback] = useState<string | null>(null);
+  const [isAboutModalOpen, setIsAboutModalOpen] = useState<boolean>(false);
 
   // Attach real-time Firestore flights listener only when authenticated and approved
   useEffect(() => {
@@ -661,9 +663,10 @@ function SmartFlightTrackerContent() {
 
         {/* Unified Views */}
         {activeTab === 'map' ? (
-          /* View 1: Live Flight Map (OpenSky Network + Leaflet + OpenStreetMap) */
+          /* View 1: Global Aircraft Tracking (Leaflet + OpenStreetMap) */
           <LiveFlightMap
             focusPoint={mapFocusPoint}
+            onOpenAbout={() => setIsAboutModalOpen(true)}
             onLookupFlight={(code) => {
               void handleSearch(code);
             }}
@@ -939,6 +942,11 @@ function SmartFlightTrackerContent() {
         </>
       )}
 
+      <AboutTrackingModal
+        isOpen={isAboutModalOpen}
+        onClose={() => setIsAboutModalOpen(false)}
+      />
+
       {/* Footer */}
       <footer className="mt-auto border-t border-slate-200 bg-white py-6">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -947,6 +955,14 @@ function SmartFlightTrackerContent() {
               <span className="font-semibold text-slate-700">Smart Flight Tracker</span>
               <span aria-hidden="true">·</span>
               <span>Cloud Firestore Flight Database</span>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setIsAboutModalOpen(true)}
+                className="text-slate-600 hover:text-blue-700 underline underline-offset-2 font-medium transition-colors"
+              >
+                About
+              </button>
             </div>
 
             <div className="flex items-center gap-3">

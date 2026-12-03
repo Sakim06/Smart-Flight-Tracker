@@ -112,12 +112,18 @@ export const DailyScheduleExplorer: React.FC<DailyScheduleExplorerProps> = ({
     ];
   }, []);
 
+  // Switching calendar date resets statusFilter to 'all' so users immediately see the new day's full roster
+  const handleSelectDate = (nextIsoDate: string) => {
+    setSelectedIsoDate(nextIsoDate);
+    setStatusFilter('all');
+  };
+
   // Day Stepper navigation: step day by delta (-1 for prev, +1 for next)
   const handleStepDay = (step: number) => {
     const parts = selectedIsoDate.split('-').map(Number);
     const curr = new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0);
     curr.setDate(curr.getDate() + step);
-    setSelectedIsoDate(toIsoDateString(curr));
+    handleSelectDate(toIsoDateString(curr));
   };
 
   // Filtered flights
@@ -292,7 +298,7 @@ export const DailyScheduleExplorer: React.FC<DailyScheduleExplorerProps> = ({
                 <button
                   key={p.label}
                   type="button"
-                  onClick={() => setSelectedIsoDate(p.iso)}
+                  onClick={() => handleSelectDate(p.iso)}
                   className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 ${
                     isSelected
                       ? 'bg-blue-600 text-white shadow-xs'
@@ -331,7 +337,7 @@ export const DailyScheduleExplorer: React.FC<DailyScheduleExplorerProps> = ({
                 value={selectedIsoDate}
                 onChange={(e) => {
                   if (e.target.value) {
-                    setSelectedIsoDate(e.target.value);
+                    handleSelectDate(e.target.value);
                   }
                 }}
                 className="px-2 py-1 text-xs font-medium text-slate-900 bg-transparent border-0 focus:outline-none cursor-pointer"
@@ -626,7 +632,7 @@ export const DailyScheduleExplorer: React.FC<DailyScheduleExplorerProps> = ({
 
                   return (
                     <tr
-                      key={flight.flightNumber}
+                      key={flight.id || flight.flightNumber}
                       onClick={() => onSelectFlight(flight)}
                       className="hover:bg-blue-50/50 transition-colors cursor-pointer group focus-within:bg-blue-50/60"
                       tabIndex={0}
@@ -821,7 +827,7 @@ export const DailyScheduleExplorer: React.FC<DailyScheduleExplorerProps> = ({
 
             return (
               <div
-                key={flight.flightNumber}
+                key={flight.id || flight.flightNumber}
                 role="button"
                 tabIndex={0}
                 onClick={() => onSelectFlight(flight)}

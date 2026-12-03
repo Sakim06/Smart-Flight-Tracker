@@ -40,6 +40,36 @@ export function hashString(str: string): number {
   return Math.abs(hash >>> 0);
 }
 
+/**
+ * Deterministic PRNG (FNV-1a 32-bit hash -> Mulberry32) keyed on a string seed
+ * such as an ISO calendar date ("YYYY-MM-DD"). Guarantees adjacent dates produce
+ * independent, well-distributed counts and flight permutations while staying
+ * 100% reproducible whenever the same date is re-selected.
+ */
+export function createDateSeededRng(seedKey: string): () => number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedKey.length; i++) {
+    h ^= seedKey.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  let state = h >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function shuffleWithRng<T>(items: T[], rng: () => number): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
 export function formatTimeString(hours: number, minutes: number): string {
   const period = hours >= 12 ? 'PM' : 'AM';
   const displayHours = hours % 12 === 0 ? 12 : hours % 12;
@@ -1149,11 +1179,56 @@ export const BLUEPRINTS: RawFlightBlueprint[] = [
   },
 ];
 
+const BLUEPRINT_BY_NORMALIZED_CODE: Map<string, RawFlightBlueprint> = new Map(
+  BLUEPRINTS.map((bp) => [bp.flightNumber.toUpperCase().replace(/\s+/g, ''), bp])
+);
+
+const DAILY_DELAY_OPTIONS = [15, 25, 40] as const;
+
+/**
+ * Determines whether a Firestore flight record was created or manually modified
+ * by an Admin (compared to the seeded default blueprint). Admin-created and
+ * Admin-modified records are always included on every calendar date so CRUD
+ * operations and status overrides remain immediately visible.
+ */
+function isAdminCustomizedFlightDoc(docData: FirestoreFlightDoc): boolean {
+  const bp = BLUEPRINT_BY_NORMALIZED_CODE.get(docData.normalizedCode);
+  if (!bp) return true; // Custom flight created by Admin
+
+  if (docData.statusOverride && docData.statusOverride !== 'AUTO') return true;
+  if ((docData.delayMinutes || 0) > 0) return true;
+  if ((docData.disruptionReason || '').trim().length > 0) return true;
+
+  if (
+    docData.airlineName !== bp.airlineName ||
+    docData.originIata !== bp.origin.iata ||
+    docData.destinationIata !== bp.destination.iata ||
+    docData.originTerminal !== bp.origin.terminal ||
+    docData.originGate !== bp.origin.gate ||
+    docData.destinationTerminal !== bp.destination.terminal ||
+    docData.destinationGate !== bp.destination.gate ||
+    docData.aircraftModel !== bp.aircraftModel ||
+    docData.registration !== bp.registration ||
+    docData.departureHour !== bp.departureHour ||
+    docData.departureMinute !== bp.departureMinute ||
+    docData.durationMinutes !== bp.durationMinutes ||
+    docData.routeType !== bp.routeType
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Generate a dynamic flight record strictly bound to an exact calendar date.
  * Features realistic date-sensitive status determination and deterministic daily variations.
  */
-export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput: Date | string): FlightRecord {
+export function buildFlightRecordForDate(
+  bp: RawFlightBlueprint,
+  targetDateInput: Date | string,
+  options?: { preserveExactTime?: boolean }
+): FlightRecord {
   let targetDate: Date;
   if (typeof targetDateInput === 'string') {
     const parts = targetDateInput.split('-').map(Number);
@@ -1179,14 +1254,20 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
 
   const isPast = dayOffset < 0;
   const isToday = dayOffset === 0;
-  const isFuture = dayOffset > 0;
 
-  // Deterministic seed for this flight on this specific date
-  const seed = hashString(`${isoDateStr}_${bp.flightNumber}`);
+  // Deterministic PRNG for this flight on this specific date
+  const flightRng = createDateSeededRng(`flight_day_${isoDateStr}_${bp.flightNumber}`);
+  const timeRoll = flightRng();
+  const statusRoll = Math.floor(flightRng() * 100);
+  const delayRoll = flightRng();
+  const gateRoll = flightRng();
+  const destGateRoll = flightRng();
+  const regRoll = flightRng();
+  const beltRoll = flightRng();
 
   // Noticeable deterministic departure minute variation per day (-20m to +25m in 5m steps)
-  // Ensures different dates produce noticeably different departure/arrival times (e.g. 10:05 vs 10:25)
-  const minuteVariation = ((seed % 10) - 4) * 5;
+  // Skipped when Admin explicitly customized the flight's scheduled time.
+  const minuteVariation = options?.preserveExactTime ? 0 : (Math.floor(timeRoll * 10) - 4) * 5;
   let depHour = bp.departureHour;
   let depMin = bp.departureMinute + minuteVariation;
   if (depMin < 0) {
@@ -1222,13 +1303,15 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
   const minsDuration = bp.durationMinutes % 60;
   const flightDurationFormatted = `${hoursDuration}h ${minsDuration < 10 ? '0' : ''}${minsDuration}m`;
 
-  // Realistic, Date-Sensitive Status Logic
+  const pickDailyDelay = () =>
+    DAILY_DELAY_OPTIONS[Math.floor(delayRoll * DAILY_DELAY_OPTIONS.length)];
+
+  // Realistic, Date-Sensitive Status Logic (when Status Mode is AUTO)
   if (isPast) {
     // 1. Past Dates (Before Today)
     // ~85% Arrived / Landed, ~10% historical Delayed, ~5% Cancelled.
-    // Zero "Scheduled" and zero "Active / Departed"!
-    const mod = seed % 100;
-    if (mod < 5) {
+    // Strictly ZERO "Scheduled" and ZERO "Active / Departed".
+    if (statusRoll < 5) {
       // ~5% Cancelled
       status = 'CANCELLED';
       statusLabel = 'Cancelled';
@@ -1236,10 +1319,10 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
       delayMinutes = 0;
       reason = 'Historical schedule cancellation due to severe adverse weather & airspace limits';
       progressPercent = 0;
-    } else if (mod < 15) {
+    } else if (statusRoll < 15) {
       // ~10% Historical Delayed
       status = 'DELAYED';
-      delayMinutes = 20 + (seed % 4) * 10; // +20m, +30m, +40m, +50m
+      delayMinutes = pickDailyDelay(); // +15m, +25m, +40m
       statusLabel = `Delayed (+${delayMinutes}m)`;
       isCancelled = false;
       reason = 'Historical arrival delay: Late inbound aircraft turnaround';
@@ -1264,21 +1347,41 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
     }
   } else if (isToday) {
     // 2. Current Date (Today)
-    // Dynamic distribution based on flight departure relative to current real-time clock:
-    // Past departure hours: Arrived / Landed (~40%) or Active / Departed (~20%)
-    // Near current hour: Delayed (~15%) or Boarding (~20%)
-    // Later in the day: Scheduled / On Time (~20%) or Cancelled (~5%)
+    // Dynamic real-time distribution relative to the current clock:
+    // Arrived / Landed, Active / Departed, On Time / Scheduled, Delayed, and Cancelled.
     if (nowMs > arrTimeMs) {
-      // Flights completed earlier today: Arrived / Landed
-      status = 'ARRIVED';
-      statusLabel = 'Landed · Arrived';
-      progressPercent = 100;
-      isCancelled = false;
-      delayMinutes = 0;
-      actualDepTime = formatTimeString(depHour, depMin);
-      actualArrTime = formatTimeString(arrDate.getHours(), arrDate.getMinutes());
-      elapsedDuration = flightDurationFormatted;
-      remainingDuration = '0m';
+      // Flights completed earlier today
+      if (statusRoll < 4) {
+        status = 'CANCELLED';
+        statusLabel = 'Cancelled';
+        isCancelled = true;
+        delayMinutes = 0;
+        reason = 'Carrier schedule cancellation due to operational disruption';
+        progressPercent = 0;
+      } else if (statusRoll < 12) {
+        status = 'DELAYED';
+        delayMinutes = pickDailyDelay();
+        statusLabel = `Delayed (+${delayMinutes}m)`;
+        isCancelled = false;
+        reason = 'Arrival delay due to late inbound aircraft turnaround';
+        progressPercent = 100;
+        actualDepTime = formatTimeString(depHour, depMin);
+        const adjustedArr = new Date(arrTimeMs + delayMinutes * 60000);
+        actualArrTime = formatTimeString(adjustedArr.getHours(), adjustedArr.getMinutes());
+        estimatedArrTime = actualArrTime;
+        elapsedDuration = flightDurationFormatted;
+        remainingDuration = '0m';
+      } else {
+        status = 'ARRIVED';
+        statusLabel = 'Landed · Arrived';
+        progressPercent = 100;
+        isCancelled = false;
+        delayMinutes = 0;
+        actualDepTime = formatTimeString(depHour, depMin);
+        actualArrTime = formatTimeString(arrDate.getHours(), arrDate.getMinutes());
+        elapsedDuration = flightDurationFormatted;
+        remainingDuration = '0m';
+      }
     } else if (nowMs >= depTimeMs && nowMs <= arrTimeMs) {
       // Flights currently airborne: Active / Departed
       status = 'DEPARTED';
@@ -1303,10 +1406,10 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
       remainingDuration = flightDurationFormatted;
 
       if (minsUntilDep >= 0 && minsUntilDep <= 90) {
-        // Within 0-90 minutes of departure: Delayed (~15%) or Boarding (~20%)
-        if ((seed % 10) < 4) {
+        // Near departure window: Delayed or Boarding
+        if (statusRoll < 30) {
           status = 'DELAYED';
-          delayMinutes = 20 + (seed % 4) * 10;
+          delayMinutes = pickDailyDelay();
           statusLabel = `Delayed (+${delayMinutes}m)`;
           isCancelled = false;
           const adjustedDep = new Date(depTimeMs + delayMinutes * 60000);
@@ -1324,12 +1427,22 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
         }
       } else {
         // Later departures today
-        if ((seed % 20) === 0) {
+        if (statusRoll < 5) {
           status = 'CANCELLED';
           statusLabel = 'Cancelled';
           isCancelled = true;
           delayMinutes = 0;
           reason = 'Carrier schedule cancellation due to severe adverse weather';
+        } else if (statusRoll < 16) {
+          status = 'DELAYED';
+          delayMinutes = pickDailyDelay();
+          statusLabel = `Delayed (+${delayMinutes}m)`;
+          isCancelled = false;
+          const adjustedDep = new Date(depTimeMs + delayMinutes * 60000);
+          const adjustedArr = new Date(arrTimeMs + delayMinutes * 60000);
+          estimatedDepTime = formatTimeString(adjustedDep.getHours(), adjustedDep.getMinutes());
+          estimatedArrTime = formatTimeString(adjustedArr.getHours(), adjustedArr.getMinutes());
+          reason = 'Air traffic slot congestion delay notice';
         } else {
           status = 'SCHEDULED';
           statusLabel = 'Scheduled · On Time';
@@ -1342,21 +1455,18 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
     }
   } else {
     // 3. Future Dates (Tomorrow and beyond)
-    // The majority (~85%) are On Time / Scheduled
-    // ~10% advance notice Delayed
-    // ~5% advance Cancelled
-    // Strictly ZERO "Active / Departed" and ZERO "Arrived / Landed"!
-    const mod = seed % 100;
-    if (mod < 5) {
+    // Majority (~85%) On Time / Scheduled, ~10% advance notice Delayed, ~5% advance Cancelled.
+    // Strictly ZERO "Active / Departed" and ZERO "Arrived / Landed".
+    if (statusRoll < 5) {
       status = 'CANCELLED';
       statusLabel = 'Cancelled (Advance Notice)';
       isCancelled = true;
       delayMinutes = 0;
       reason = 'Advance operational cancellation due to carrier network schedule change';
       progressPercent = 0;
-    } else if (mod < 15) {
+    } else if (statusRoll < 15) {
       status = 'DELAYED';
-      delayMinutes = 25 + (seed % 3) * 10; // +25m, +35m, +45m
+      delayMinutes = pickDailyDelay(); // +15m, +25m, +40m
       statusLabel = `Delayed (+${delayMinutes}m Notice)`;
       isCancelled = false;
       reason = 'Anticipated slot congestion delay notice';
@@ -1379,13 +1489,13 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
     remainingDuration = flightDurationFormatted;
   }
 
-  // Varied gates and registrations per day based on deterministic seed
-  const originGateNum = bp.routeType === 'domestic' ? ((seed % 10) + 1) : ((seed % 14) + 1);
-  const destGateNum = (((seed * 3) % 18) + 1);
+  // Varied gates (Gate 1–Gate 8 origin) and aircraft tail registration per day based on deterministic date seed
+  const originGateNum = Math.floor(gateRoll * 8) + 1;
+  const destGateNum = Math.floor(destGateRoll * 12) + 1;
   const originGate = `Gate ${originGateNum}`;
   const destGate = `Gate ${destGateNum}`;
   const regSuffixList = ['A', 'B', 'C', 'G', 'K', 'J', 'M', 'R', 'T', 'V'];
-  const regSuffix = regSuffixList[seed % regSuffixList.length];
+  const regSuffix = regSuffixList[Math.floor(regRoll * regSuffixList.length)];
   const registration = bp.registration.slice(0, -1) + regSuffix;
 
   const dateTag = dayOffset === 0 ? 'today' : dayOffset === 1 ? 'tomorrow' : dayOffset === 2 ? 'day_after' : isoDateStr;
@@ -1416,7 +1526,7 @@ export function buildFlightRecordForDate(bp: RawFlightBlueprint, targetDateInput
     destination: {
       ...bp.destination,
       gate: destGate,
-      baggageClaim: status === 'ARRIVED' ? `Belt ${((seed % 6) + 1)}` : null,
+      baggageClaim: status === 'ARRIVED' ? `Belt ${Math.floor(beltRoll * 6) + 1}` : null,
       weather: {
         condition: 'Clear Sky',
         temperatureC: 22,
@@ -1639,7 +1749,7 @@ export interface DailyScheduleResponse {
 }
 
 /**
- * Deterministically selects a realistic subset of flights (between 8 and 16 flights)
+ * Deterministically selects a realistic subset of flights (between 12 and 25 flights)
  * for a specific calendar date, balanced between domestic and international routes.
  * Re-selecting a previously chosen date returns the identical subset.
  */
@@ -1657,40 +1767,52 @@ export function getFlightSubsetForDate(targetDateInput: Date | string): RawFligh
   }
 
   const isoDateStr = toIsoDateString(targetDate);
-  const dateHash = hashString(`schedule_roster_date_${isoDateStr}`);
+  const rng = createDateSeededRng(`schedule_roster_date_${isoDateStr}`);
 
-  // Determine daily flight count: strictly between 8 and 16 (e.g. 9, 11, 14)
-  const targetCount = 8 + (dateHash % 9);
+  // Determine daily flight count: strictly between 12 and 25, guaranteed distinct on adjacent dates
+  const minCount = Math.min(12, BLUEPRINTS.length);
+  const maxCount = Math.min(25, BLUEPRINTS.length);
+  const rangeSize = maxCount - minCount + 1;
+  const daySerial = Math.floor(
+    Date.UTC(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate()) / 86400000
+  );
+  const targetCount =
+    rangeSize >= 6
+      ? minCount + ((((daySerial * 5 + Math.floor(rng() * 4)) % rangeSize) + rangeSize) % rangeSize)
+      : minCount + Math.floor(rng() * rangeSize);
 
-  const domesticPool = BLUEPRINTS.filter((bp) => bp.routeType === 'domestic');
-  const internationalPool = BLUEPRINTS.filter((bp) => bp.routeType === 'international');
+  const domesticPool = shuffleWithRng(
+    BLUEPRINTS.filter((bp) => bp.routeType === 'domestic'),
+    rng
+  );
+  const internationalPool = shuffleWithRng(
+    BLUEPRINTS.filter((bp) => bp.routeType === 'international'),
+    rng
+  );
 
-  // Ensure balance: roughly half domestic and half international, minimum 4 each
-  let targetDomestic = Math.floor(targetCount / 2);
-  let targetInternational = targetCount - targetDomestic;
+  const domRatio = 0.42 + rng() * 0.18;
+  let targetDomestic = Math.min(
+    domesticPool.length,
+    Math.max(Math.min(4, domesticPool.length), Math.round(targetCount * domRatio))
+  );
+  let targetInternational = Math.min(
+    internationalPool.length,
+    Math.max(0, targetCount - targetDomestic)
+  );
 
-  if (targetDomestic < 4) {
-    targetDomestic = 4;
-    targetInternational = targetCount - 4;
-  } else if (targetInternational < 4) {
-    targetInternational = 4;
-    targetDomestic = targetCount - 4;
+  if (targetDomestic + targetInternational < targetCount) {
+    const remaining = targetCount - (targetDomestic + targetInternational);
+    if (domesticPool.length - targetDomestic >= remaining) {
+      targetDomestic += remaining;
+    } else {
+      targetInternational = Math.min(internationalPool.length, targetInternational + remaining);
+    }
   }
 
-  // Deterministically rank and pick flights from each pool using date-seeded score
-  const scoredDomestic = domesticPool
-    .map((bp) => ({ bp, score: hashString(`${isoDateStr}_dom_${bp.flightNumber}`) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, targetDomestic)
-    .map((item) => item.bp);
-
-  const scoredInternational = internationalPool
-    .map((bp) => ({ bp, score: hashString(`${isoDateStr}_intl_${bp.flightNumber}`) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, targetInternational)
-    .map((item) => item.bp);
-
-  return [...scoredDomestic, ...scoredInternational];
+  return [
+    ...domesticPool.slice(0, targetDomestic),
+    ...internationalPool.slice(0, targetInternational),
+  ];
 }
 
 /**
@@ -1840,17 +1962,39 @@ export function buildFlightRecordFromDoc(
     distanceKm: docData.distanceKm,
   };
 
-  const base = buildFlightRecordForDate(bp, targetDateInput);
+  const matchedBp = BLUEPRINT_BY_NORMALIZED_CODE.get(docData.normalizedCode);
+  const isCustomFlight = !matchedBp;
+  const hasCustomTime =
+    isCustomFlight ||
+    docData.departureHour !== matchedBp.departureHour ||
+    docData.departureMinute !== matchedBp.departureMinute;
+  const hasCustomOriginGate =
+    isCustomFlight || docData.originGate !== matchedBp.origin.gate;
+  const hasCustomDestGate =
+    isCustomFlight || docData.destinationGate !== matchedBp.destination.gate;
+  const hasCustomRegistration =
+    isCustomFlight || docData.registration !== matchedBp.registration;
+
+  const base = buildFlightRecordForDate(bp, targetDateInput, {
+    preserveExactTime: hasCustomTime,
+  });
   base.id = docData.id;
   base.statusOverride = docData.statusOverride;
 
-  // Preserve Admin-configured gates, terminals, aircraft details & registration
+  // Preserve Admin-configured terminals/aircraft, and preserve gates/registration
+  // when explicitly customized by Admin; otherwise allow date-seeded daily variations.
   base.origin.terminal = docData.originTerminal || base.origin.terminal;
-  base.origin.gate = docData.originGate || base.origin.gate;
+  if (hasCustomOriginGate && docData.originGate) {
+    base.origin.gate = docData.originGate;
+  }
   base.destination.terminal = docData.destinationTerminal || base.destination.terminal;
-  base.destination.gate = docData.destinationGate || base.destination.gate;
+  if (hasCustomDestGate && docData.destinationGate) {
+    base.destination.gate = docData.destinationGate;
+  }
   base.aircraft.model = docData.aircraftModel || base.aircraft.model;
-  base.aircraft.registration = docData.registration || base.aircraft.registration;
+  if (hasCustomRegistration && docData.registration) {
+    base.aircraft.registration = docData.registration;
+  }
 
   // Apply explicit Admin status override when configured
   if (docData.statusOverride && docData.statusOverride !== 'AUTO') {
@@ -1986,7 +2130,11 @@ export function searchFirestoreFlights(
 }
 
 /**
- * Generate a daily flight schedule directly from Firestore flight records.
+ * Generate a dynamic, date-seeded daily flight schedule from Firestore flight records.
+ * - Deterministically selects a varied subset (12–25 flights) from the seeded catalog
+ *   pool for each calendar date (`YYYY-MM-DD`), balanced across domestic & international routes.
+ * - Always includes any Admin-created custom flights and Admin-modified flights so CRUD
+ *   actions and manual status overrides are 100% visible across dates.
  */
 export function generateDailyScheduleFromFlights(
   docs: FirestoreFlightDoc[],
@@ -2016,8 +2164,96 @@ export function generateDailyScheduleFromFlights(
   const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
   const targetMidnight = new Date(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate(), 0, 0, 0, 0);
   const dayOffset = Math.round((targetMidnight.getTime() - todayMidnight.getTime()) / (1000 * 60 * 60 * 24));
+  const isoDateString = toIsoDateString(targetDate);
 
-  const flights = docs.map((docItem) => {
+  // Partition Firestore flights into always-included (Admin-created/edited) vs seeded catalog pool
+  const alwaysIncluded: FirestoreFlightDoc[] = [];
+  const catalogPool: FirestoreFlightDoc[] = [];
+
+  for (const docItem of docs) {
+    if (isAdminCustomizedFlightDoc(docItem)) {
+      alwaysIncluded.push(docItem);
+    } else {
+      catalogPool.push(docItem);
+    }
+  }
+
+  let selectedDocs: FirestoreFlightDoc[];
+
+  if (docs.length <= 12) {
+    selectedDocs = [...docs];
+  } else {
+    const rng = createDateSeededRng(`daily_schedule_roster_${isoDateString}`);
+    const minTotal = Math.min(12, docs.length);
+    const maxTotal = Math.min(25, docs.length);
+    const rangeSize = maxTotal - minTotal + 1;
+    const daySerial = Math.floor(
+      Date.UTC(targetDate.getFullYear(), targetDate.getMonth(), targetDate.getDate()) / 86400000
+    );
+    const desiredTotal =
+      rangeSize >= 6
+        ? minTotal + ((((daySerial * 5 + Math.floor(rng() * 4)) % rangeSize) + rangeSize) % rangeSize)
+        : minTotal + Math.floor(rng() * rangeSize);
+
+    const neededFromPool = Math.max(0, desiredTotal - alwaysIncluded.length);
+
+    if (neededFromPool === 0 || catalogPool.length === 0) {
+      selectedDocs = [...alwaysIncluded];
+    } else if (neededFromPool >= catalogPool.length) {
+      selectedDocs = [...alwaysIncluded, ...catalogPool];
+    } else {
+      // Stable canonical sort before seeded shuffle so Firestore snapshot order never alters results
+      const canonicalCatalog = [...catalogPool].sort((a, b) =>
+        a.normalizedCode.localeCompare(b.normalizedCode)
+      );
+
+      const domesticPool = shuffleWithRng(
+        canonicalCatalog.filter((d) => d.routeType === 'domestic'),
+        rng
+      );
+      const internationalPool = shuffleWithRng(
+        canonicalCatalog.filter((d) => d.routeType === 'international'),
+        rng
+      );
+
+      // Balanced domestic/international mix (42%–60% domestic, minimum 4 each when available)
+      const domRatio = 0.42 + rng() * 0.18;
+      let targetDomestic = Math.min(
+        domesticPool.length,
+        Math.max(Math.min(4, domesticPool.length), Math.round(neededFromPool * domRatio))
+      );
+      let targetInternational = Math.min(
+        internationalPool.length,
+        Math.max(0, neededFromPool - targetDomestic)
+      );
+
+      if (targetDomestic + targetInternational < neededFromPool) {
+        const deficit = neededFromPool - (targetDomestic + targetInternational);
+        if (domesticPool.length - targetDomestic >= deficit) {
+          targetDomestic += deficit;
+        } else {
+          targetInternational = Math.min(internationalPool.length, targetInternational + deficit);
+        }
+      }
+
+      const pickedCatalog = [
+        ...domesticPool.slice(0, targetDomestic),
+        ...internationalPool.slice(0, targetInternational),
+      ];
+
+      // Deduplicate by id just in case
+      const seenIds = new Set<string>();
+      selectedDocs = [];
+      for (const item of [...alwaysIncluded, ...pickedCatalog]) {
+        if (!seenIds.has(item.id)) {
+          seenIds.add(item.id);
+          selectedDocs.push(item);
+        }
+      }
+    }
+  }
+
+  const flights = selectedDocs.map((docItem) => {
     const flight = buildFlightRecordFromDoc(docItem, targetDate);
     const multiDayMap: Record<number, FlightRecord> = {
       0: buildFlightRecordFromDoc(docItem, getRelativeDate(0)),
@@ -2041,7 +2277,7 @@ export function generateDailyScheduleFromFlights(
     date: targetDate,
     dateString: formatDateString(targetDate),
     fullDateString: formatFullDateString(targetDate),
-    isoDateString: toIsoDateString(targetDate),
+    isoDateString,
     dayOffset,
     isToday: dayOffset === 0,
     isPast: dayOffset < 0,
